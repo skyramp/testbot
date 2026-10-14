@@ -204,6 +204,10 @@ inputs:
     description: "Language for user-facing Testbot output (PR comments, report, Testbot PR body). Supported: en, ja"
     required: false
     default: "en"
+  reportStyle:
+    description: "Audience of the report posted on the code PR. technical: the standard report. business-user: a report for readers who do not read code; it replaces the PR comment only (the Testbot PR body and the run summary stay technical). business-user needs a Claude Code agent (Anthropic API key or Bedrock) and generatedTestsMode separate-branch; otherwise the technical report is posted. Supported: technical, business-user"
+    required: false
+    default: "technical"
   enableDebug:
     description: "Enable debug logging"
     required: false
