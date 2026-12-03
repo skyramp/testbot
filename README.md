@@ -50,16 +50,28 @@ Once the setup PR is merged, Testbot runs automatically on each subsequent pull 
 
 ### Staged pipeline (experimental)
 
-Setting `pipeline: staged` swaps the single-agent flow for a ten-stage pipeline. Each stage runs in its own Claude Code session, its output is checked by deterministic exit gates, and a failed gate earns one retry with the failure fed back. The stages: preflight → analyze → deploy → recommend → generate / generate-ui → adapt → finalize → report → deliver. Stages without a dependency between them run in parallel. The report stage runs whenever the run itself was not stopped from outside, and when its own checks fail it is assembled deterministically from the other stages' output (the check run is then `neutral`, not `success`). Deliver opens or updates a Testbot PR from a `skyramp-testbot/<dev-branch>-tests` branch; the classic flow uses `skyramp-testbot/pr-<n>`, so a repo that switches pipelines gets a second tests PR until the old one is closed.
+Setting `pipeline: staged` swaps the single-agent flow for a staged pipeline that runs in two steps: preflight → plan → write, or (no running app needed) the unit path — write with no app, then native-run and finalize; every run ends in report → deliver. Plan, write and finalize each run in their own Claude Code session whose output is checked by deterministic exit gates; a failed gate is fed back for one repair. Preflight, native-run, report and deliver are deterministic and run no session. Plan reads the change, splits its requirements into testable clauses, decides by Validation Triage what evidence each clause still needs, writes the test plan, and — only when triage needs the running app — brings the app up from the repo's recorded recipe and leaves it running for write. When existing CI results or unit-level evidence are enough, no app is started. The write step writes backend and UI tests straight into the repo, runs them, sorts each failure (a test that follows its expected outcome and fails is a defect to report, never a test to bend), fixes only test bugs, and makes the change set commit-ready. The unit path obtains evidence natively: write, with no app, writes new tests in the repository's own framework (pytest, Jest or Vitest), placement and process-local mocks; native-run runs exactly the selected existing and new tests — never the whole suite — in the environment the repository's own tooling makes (uv, poetry, pipenv or its virtualenv; its lockfile's Node manager), recording what the framework reports for each; finalize lints the new unit tests in place. native-run also re-runs, after write, the tests write added or updated that stay in one process (unit, jsdom, in-process API tests), so their results are the framework's, not the session's; a run in which it selected tests and ran none is reported as such (a `neutral` check with the reasons), never as passed. The unit path runs beside write, or alone when nothing needs the running app. Plan and write checkpoint their result to a file as they work, so a session that times out still hands on what it finished. The report stage runs whenever the run itself was not stopped from outside: it is assembled deterministically from the other stages' output and the prose the write step already wrote about the change (the check run is `neutral`, not `success`, when the run budget ran out or the report is partial). Deliver opens or updates a Testbot PR from a `skyramp-testbot/<dev-branch>-tests` branch; the classic flow uses `skyramp-testbot/pr-<n>`, so a repo that switches pipelines gets a second tests PR until the old one is closed. On the unit path the new unit tests land in the same tests PR, including a generated test that fails because the code disagrees with the requirement it asserts (its result says so). A run that writes no new test opens no PR.
 
 Same outputs, PR comment and check run. The `target*` lifecycle inputs are not used (the app is brought up from the repo's own `.skyramp/` recipe), and `generatedTestsMode: same-branch` is not supported — nothing is committed and a warning is logged. Differences to know about:
 
-- The test runtime (pytest, the Skyramp SDK, Playwright browsers) is installed from the repo's own CI workflow so adapt can run the tests it places.
+- The test runtime (pytest, the Skyramp SDK, Playwright browsers) is installed from the repo's own CI workflow so the write step can run the tests it places.
 - `testbotTimeout` is a whole-run budget. Shortly before it (a grace window of 10 percent, between 1 and 3 minutes, is reserved for the report) in-flight sessions are killed and the report still runs.
-- The app the deploy stage brought up is torn down at the end of the run using the recipe's recorded teardown.
+- The app the plan step brought up is torn down at the end of the run using the recorded teardown.
+- `trustedChecks` names the CI checks and commit statuses triage may count as existing evidence (`*` globs; `name=kind`, e.g. `typecheck=static_analysis`). A result counts only when it is trusted, produced for the commit under test, finished and successful; a stale or untrusted one never does. Empty (the default) trusts none. The report's `validation` block records triage's rationale, the evidence it accepted and every gap it could not close.
 - `authTokenCommand` and `uiCredentials` work as in the classic flow: the token (as `SKYRAMP_TEST_TOKEN`) and credentials (as `SKYRAMP_UI_CREDENTIALS`) reach the stages that write and run tests, masked in the log. Literal test env is read from the repo's own CI workflow; the `sessionEnv` input (one `KEY=VALUE` per line) supplies the values CI takes from secrets.
 - The run uploads a `skyramp-staged-run-<job>-<attempt>` artifact with every stage's JSON output, per-attempt session logs, and a per-stage time / cost / token table (also printed to the job summary).
 - Runs locally too: `cd packages/core && npm run build:staged && node dist/staged.js --repo <checkout> --base-branch origin/main`.
+- Testbot V3: when the Skyramp app dispatches the workflow, pass its `skyramp_run_id` input as `skyrampRunId`, and grant `id-token: write`. Testbot then checks out the sources the app froze, with GitHub credentials the app scopes to them and renews, and reports the result to the app. Every credential reference the Target requires must be set in the Testbot step's `env`. The run's budget comes from the policy's timeout, not `testbotTimeout`. `skyrampAppOrigin` names a non-production app. A workflow that decides not to run Testbot for a run, such as for a draft pull request, sets `skipReason` alongside `skyrampRunId`. The engine reports the reason on one line, shortened to 200 characters, and bypasses the handshake and test pipeline. The run gets a neutral check. A skip without a run ID fails the step.
+
+An intentional `skipReason` is supported only on GitHub Actions. Its neutral check satisfies a GitHub required status check even though the run provides no validation evidence. An organization should authorize the workflow's skip decisions accordingly: a label or text controlled by the pull request author can otherwise bypass validation. Azure DevOps workflows cannot report an intentional skip through this input.
+
+### Workflow-provided application provenance
+
+A customer workflow can build and start an application before Testbot. Setup can record the job checkout as that component's revision source only after establishing that the running component was built from that checkout. The engine snapshots the Git checkout at the root of `GITHUB_WORKSPACE` before its stages run and supplies `SKYRAMP_JOB_CHECKOUT_SHA` to the stored revision script only when the run's frozen configuration marks the Test Environment as workflow-provided. Older captures omit the flag and receive no checkout SHA. When that value is unset or empty, the script must omit that component's JSON key, or report it as `null`, and keep reporting other components; it must not emit an empty commit or fail the whole script. If the component was built from a checkout in a subdirectory, use its own version or deployment metadata.
+
+This proves which commit the job checked out, not that the running application was built from it on every later run. The saved setup is not bound to the workflow's content or `job_workflow_sha`. If checkout, build or startup steps change—for example to run a prebuilt image or persistent service—run setup again and use the application's own version or deployment metadata when appropriate. A setup's earlier conclusion is not proof that the new workflow still builds the application from its checkout.
+
+The revision script starts in a separate working directory and does not inherit `GITHUB_WORKSPACE`. Hiding that variable minimizes inherited context; it is not itself a filesystem access-control guarantee. Filesystem and process isolation depend on the engine's configured isolation boundary.
 
 ## Prerequisites
 
@@ -69,7 +81,7 @@ Before using this action, ensure you have:
 - [ ] A Claude Code API key stored in GitHub Secrets as `ANTHROPIC_API_KEY`
 - [ ] Docker available in your runner (for the Skyramp Executor)
 - [ ] A project whose services can be started in CI (the action runs `docker compose up -d --build` by default)
-- [ ] Existing Skyramp tests or a test directory structure (Testbot creates `.skyramp/workspace.yml` on its first run)
+- [ ] Existing Skyramp tests or a test directory structure
 
 ## Action Inputs
 
@@ -97,18 +109,18 @@ See [AWS Bedrock](#aws-bedrock) for the full setup (OIDC, IAM permissions, examp
 
 ### Target Lifecycle
 
-| Input                                | Description                                                                                                                                                                                                                                                   | Default                                                                 |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| `targetSetupCommand`                 | Command to start services before testing. Can emit a JSON object on its last stdout line to override the workspace `baseUrl` at runtime (e.g. `{"baseUrl": "http://remote-host:8000"}`, or `{"services": {"backend": {"baseUrl": "..."}}}` for multi-service) | workspace.yml `serverStartCommand`, else `docker compose up -d --build` |
-| `skipTargetSetup`                    | Skip running the service startup command                                                                                                                                                                                                                      | `false`                                                                 |
-| `targetSetupRetries`                 | Retries for `targetSetupCommand` on failure (e.g. transient DockerHub 502s)                                                                                                                                                                                   | `3`                                                                     |
-| `targetSetupRetryDelay`              | Delay in seconds between setup retries                                                                                                                                                                                                                        | `10`                                                                    |
-| `targetReadyCheckCommand`            | Command to verify services are ready (retried until success or timeout). When empty, auto-generates curl health checks against the workspace service base URLs                                                                                                | `''` (auto)                                                             |
-| `targetReadyCheckTimeout`            | Max seconds to wait for the ready check to succeed                                                                                                                                                                                                            | `1800`                                                                  |
-| `targetReadyCheckInterval`           | Seconds between ready check poll attempts                                                                                                                                                                                                                     | `30`                                                                    |
-| `targetReadyCheckDiagnosticsCommand` | Command to collect diagnostics on ready-check timeout                                                                                                                                                                                                         | Docker container status/logs                                            |
-| `targetTeardownCommand`              | Command to tear down services (runs in the post step, guaranteed even on failure/cancellation)                                                                                                                                                                | `''`                                                                    |
-| `skipTargetTeardown`                 | Skip running the service teardown command                                                                                                                                                                                                                     | `false`                                                                 |
+| Input                                | Description                                                                                                                                                                                                                                        | Default                        |
+| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| `targetSetupCommand`                 | Command to start services before testing. Can emit a JSON object on its last stdout line to override the base URL at runtime (e.g. `{"baseUrl": "http://remote-host:8000"}`, or `{"services": {"backend": {"baseUrl": "..."}}}` for multi-service) | `docker compose up -d --build` |
+| `skipTargetSetup`                    | Skip running the service startup command                                                                                                                                                                                                           | `false`                        |
+| `targetSetupRetries`                 | Retries for `targetSetupCommand` on failure (e.g. transient DockerHub 502s)                                                                                                                                                                        | `3`                            |
+| `targetSetupRetryDelay`              | Delay in seconds between setup retries                                                                                                                                                                                                             | `10`                           |
+| `targetReadyCheckCommand`            | Command to verify services are ready (retried until success or timeout). When empty, no extra check runs                                                                                                                                           | `''`                           |
+| `targetReadyCheckTimeout`            | Max seconds to wait for the ready check to succeed                                                                                                                                                                                                 | `1800`                         |
+| `targetReadyCheckInterval`           | Seconds between ready check poll attempts                                                                                                                                                                                                          | `30`                           |
+| `targetReadyCheckDiagnosticsCommand` | Command to collect diagnostics on ready-check timeout                                                                                                                                                                                              | Docker container status/logs   |
+| `targetTeardownCommand`              | Command to tear down services (runs in the post step, guaranteed even on failure/cancellation)                                                                                                                                                     | `''`                           |
+| `skipTargetTeardown`                 | Skip running the service teardown command                                                                                                                                                                                                          | `false`                        |
 
 ### Authentication & Access
 
@@ -132,11 +144,10 @@ See [AWS Bedrock](#aws-bedrock) for the full setup (OIDC, IAM permissions, examp
 
 ### Skyramp & MCP Versions
 
-| Input                    | Description                                                                                 | Default                       |
-| ------------------------ | ------------------------------------------------------------------------------------------- | ----------------------------- |
-| `engineVersion`          | Testbot engine version: an exact version, a semver range, or an npm dist-tag such as `next` | npm `latest`                  |
-| `skyrampExecutorVersion` | Skyramp Executor Docker image version                                                       | workspace.yml, else `v1.3.51` |
-| `skyrampMcpVersion`      | Skyramp MCP package version                                                                 | workspace.yml, else `latest`  |
+| Input                    | Description                                                                                 | Default      |
+| ------------------------ | ------------------------------------------------------------------------------------------- | ------------ |
+| `engineVersion`          | Testbot engine version: an exact version, a semver range, or an npm dist-tag such as `next` | npm `latest` |
+| `skyrampMcpVersion`      | Skyramp MCP package version                                                                 | `latest`     |
 
 ### Behavior, Retries & Reporting
 
@@ -181,7 +192,7 @@ See [AWS Bedrock](#aws-bedrock) for the full setup (OIDC, IAM permissions, examp
 Testbot runs on Claude Code:
 
 ```yaml
-- uses: skyramp/testbot@v1
+- uses: skyramp/testbot@v3
   with:
     skyrampLicenseFile: ${{ secrets.SKYRAMP_LICENSE }}
     anthropicApiKey: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -211,7 +222,7 @@ steps:
     with:
       role-to-assume: ${{ vars.SKYRAMP_TESTBOT_AWS_ROLE_ARN }} # not a secret
       aws-region: us-east-1
-  - uses: skyramp/testbot@v1
+  - uses: skyramp/testbot@v3
     with:
       useBedrock: true
       awsRegion: us-east-1
@@ -235,7 +246,7 @@ steps:
 ### Custom Service Startup Command
 
 ```yaml
-- uses: skyramp/testbot@v1
+- uses: skyramp/testbot@v3
   with:
     skyrampLicenseFile: ${{ secrets.SKYRAMP_LICENSE }}
     anthropicApiKey: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -262,7 +273,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: skyramp/testbot@v1
+      - uses: skyramp/testbot@v3
         with:
           skyrampLicenseFile: ${{ secrets.SKYRAMP_LICENSE }}
           anthropicApiKey: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -273,7 +284,7 @@ jobs:
 If your token must be generated at runtime (e.g. by calling a login endpoint or running a CLI), use the `authTokenCommand` input. The command runs after services start, and its stdout is captured as the token:
 
 ```yaml
-- uses: skyramp/testbot@v1
+- uses: skyramp/testbot@v3
   with:
     skyrampLicenseFile: ${{ secrets.SKYRAMP_LICENSE }}
     anthropicApiKey: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -287,7 +298,7 @@ The token is automatically registered as a secret so it is masked in the workflo
 For apps that require authentication before recording browser flows, pass credentials via `uiCredentials` (store as a secret). Testbot logs in once before recording UI/E2E tests. Declare **every** field the login form needs as a `key=value` pair — not just username/password. If the form has extra fields (a tenant ID, company code, domain, …), add them as additional pairs; a login field with no matching pair is reported as a missing credential instead of being submitted empty.
 
 ```yaml
-- uses: skyramp/testbot@v1
+- uses: skyramp/testbot@v3
   with:
     skyrampLicenseFile: ${{ secrets.SKYRAMP_LICENSE }}
     anthropicApiKey: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -325,7 +336,7 @@ single-credential input behaves exactly as before.
 ### Without Auto-commit (Manual Review)
 
 ```yaml
-- uses: skyramp/testbot@v1
+- uses: skyramp/testbot@v3
   with:
     skyrampLicenseFile: ${{ secrets.SKYRAMP_LICENSE }}
     anthropicApiKey: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -337,7 +348,7 @@ single-credential input behaves exactly as before.
 By default Testbot opens a Testbot PR with the test changes into your feature branch. To commit the changes directly onto the feature branch instead:
 
 ```yaml
-- uses: skyramp/testbot@v1
+- uses: skyramp/testbot@v3
   with:
     skyrampLicenseFile: ${{ secrets.SKYRAMP_LICENSE }}
     anthropicApiKey: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -346,13 +357,7 @@ By default Testbot opens a Testbot PR with the test changes into your feature br
 
 ### Custom Test Directory Location
 
-Test directory locations are configured per-service in `.skyramp/workspace.yml` (created by Testbot on its first run):
-
-```yaml
-services:
-  - serviceName: api
-    testDirectory: api/tests
-```
+Testbot puts new tests where the repository keeps its own: its test layout and the directories its CI runs. To put a type of test somewhere else, set a test convention for that repository on the Target's Setup page. `.skyramp/workspace.yml` is no longer read (SKYR-5829).
 
 ### Multi-repo Analysis
 
@@ -366,7 +371,7 @@ When a change spans repositories (e.g. a frontend and a backend), check out the 
   with:
     repository: my-org/backend
     path: backend
-- uses: skyramp/testbot@v1
+- uses: skyramp/testbot@v3
   with:
     skyrampLicenseFile: ${{ secrets.SKYRAMP_LICENSE }}
     anthropicApiKey: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -376,7 +381,7 @@ When a change spans repositories (e.g. a frontend and a backend), check out the 
 ### Using Outputs
 
 ```yaml
-- uses: skyramp/testbot@v1
+- uses: skyramp/testbot@v3
   id: skyramp
   with:
     skyrampLicenseFile: ${{ secrets.SKYRAMP_LICENSE }}
